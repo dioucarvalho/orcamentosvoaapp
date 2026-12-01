@@ -1053,6 +1053,7 @@ async function cloudLoadAll(){
     // VENDAS — monta a lista (com a mesma privacidade do admin para quem não é admin).
     state.vendas=((vendasR&&vendasR.data)||[]).map(r=>{ const v=Object.assign({},r.data||{}); v.id=r.id; v.ownerId=r.user_id||v.ownerId||''; v.owner=(r.user_id&&state.profilesById[r.user_id])||r.owner_nome||v.owner||''; v.orcamentoId=r.orcamento_id||v.orcamentoId||''; return v; });
     if(_hideAdmin && (_admIds.size||_admNomes.size)){ state.vendas=state.vendas.filter(v=>!(_admIds.has(v.ownerId)||_admNomes.has(v.owner))); }
+    try{ await cloudLoadCompartilhadas(); await backfillShares(); }catch(e){ console.error('compartilhadas(boot)',e); }
     // Financeiro (admin): carrega já no boot para o sino/aviso de "contas do dia" ter dados
     // desde a abertura do sistema — sem depender de o usuário entrar na aba Financeiro.
     if(currentRole()==='admin'){ try{ await cloudLoadFinanceiro(); }catch(e){ console.error('cloudLoadFinanceiro(boot)',e); } }
@@ -2460,6 +2461,46 @@ async function cloudDeleteVendaDoc(path){
 }
 
 // ---- Persistência da venda ----
+// ---------------------------------------------------------------------------
+// Comissão compartilhada (50/50): registro LEVE e isolado, lido pelas duas partes
+// (quem lançou e quem recebeu) + gestão. Não expõe a venda inteira — só os dados
+// de conferência. Requer a migração 'migracao_comissoes_compartilhadas.sql'.
+// ---------------------------------------------------------------------------
+function cloudLoadCompartilhadas(){
+  state.compartilhadas=state.compartilhadas||[];
+  if(!sb||!state.user) return Promise.resolve();
+  return sb.from('comissoes_compartilhadas').select('*').then(({data,error})=>{
+    if(error){ console.warn('comissoes_compartilhadas indisponível (rode a migração)'); return; }
+    state.compartilhadas=(data||[]).map(r=>({ id:r.id, vendaId:r.venda_id, deId:r.de_id, deNome:r.de_nome||'', paraId:r.para_id, paraNome:r.para_nome||'', mes:r.mes||'', dataVenda:r.data_venda||'', cliente:r.cliente||'', numReserva:r.num_reserva||'', fornecedor:r.fornecedor||'', comissaoTotal:Number(r.comissao_total)||0 }));
+  }).catch(e=>{ console.error('cloudLoadCompartilhadas',e); });
+}
+function _vendaComTotal(v){ return Number(v.comissaoTotal)||((Number(v.comissaoAgencia)||0)+(Number(v.comissaoFornecedor)||0))||0; }
+async function cloudSyncShare(v){
+  if(!sb||!state.user||!v) return;
+  const id='share-'+v.id;
+  state.compartilhadas=state.compartilhadas||[];
+  if(v.compartilhada && v.coownerId){
+    const row={ id, venda_id:v.id, de_id:v.ownerId||state.user.id, de_nome:v.owner||state.user.name||'', para_id:v.coownerId, para_nome:v.coowner||((state.profilesById||{})[v.coownerId])||'', mes:(v.dataVenda||'').slice(0,7), data_venda:(v.dataVenda||'').slice(0,10), cliente:((v.passageiros&&v.passageiros[0]&&v.passageiros[0].nome)||''), num_reserva:v.numReserva||'', fornecedor:v.fornecedor||'', comissao_total:_vendaComTotal(v) };
+    try{ await sb.from('comissoes_compartilhadas').upsert(row); }catch(e){ console.error('cloudSyncShare upsert',e); return; }
+    state.compartilhadas=state.compartilhadas.filter(s=>s.id!==id);
+    state.compartilhadas.push({ id, vendaId:v.id, deId:row.de_id, deNome:row.de_nome, paraId:row.para_id, paraNome:row.para_nome, mes:row.mes, dataVenda:row.data_venda, cliente:row.cliente, numReserva:row.num_reserva, fornecedor:row.fornecedor, comissaoTotal:row.comissao_total });
+  } else {
+    await cloudExcluirShare(v.id);
+  }
+}
+async function cloudExcluirShare(vendaId){
+  if(!sb||!state.user) return;
+  const id='share-'+vendaId;
+  try{ await sb.from('comissoes_compartilhadas').delete().eq('id',id); }catch(e){ console.error('cloudExcluirShare',e); }
+  state.compartilhadas=(state.compartilhadas||[]).filter(s=>s.id!==id);
+}
+// Gestão: garante que toda venda já compartilhada tenha seu registro leve (para as
+// vendas lançadas ANTES desta tabela existir). Idempotente; só cria o que faltar.
+async function backfillShares(){
+  if(!(currentRole()==='admin'||currentRole()==='gerente')) return;
+  const compart=(state.vendas||[]).filter(v=>v.compartilhada&&v.coownerId);
+  for(const v of compart){ const id='share-'+v.id; if(!(state.compartilhadas||[]).some(s=>s.id===id)){ await cloudSyncShare(v); } }
+}
 async function cloudSaveVenda(v){
   if(!sb||!state.user) return false;
   try{
@@ -3161,6 +3202,7 @@ async function _doSaveVenda(v){
   closeVendaForm();
   const ok=await cloudSaveVenda(v);
   toast(ok?'Venda salva na nuvem':'Venda salva neste navegador, mas a nuvem não confirmou. Verifique a conexão.',ok?'success':'warning');
+  try{ await cloudSyncShare(v); }catch(e){ console.error('cloudSyncShare',e); }
   salvarClientesDaVenda(v);
 }
 function closeVendaForm(){ const fw=document.getElementById('vendaFormWrap'); if(fw) fw.innerHTML=''; currentVenda=null; renderVendasMain(); }
@@ -3169,6 +3211,7 @@ function deleteVenda(id){ const v=(state.vendas||[]).find(x=>x.id===id); if(!v) 
   state.vendas=(state.vendas||[]).filter(x=>x.id!==id);
   renderVendasMain();
   cloudDeleteVenda(id).then(ok=>{ toast(ok?'Venda excluída':'Removida deste navegador, mas a nuvem não confirmou.',ok?'success':'warning'); });
+  try{ await cloudExcluirShare(id); }catch(e){ console.error('cloudExcluirShare',e); }
   try{ await _excluirReservaPosvendaDaVenda(id); }catch(e){ console.error('cascata posvenda',e); }
   if(orcId){ try{ await _marcarOrcamentoPerdidoPorVendaExcluida(orcId); }catch(e){ console.error('cascata orçamento',e); } }
 } }); }
@@ -4275,7 +4318,10 @@ function buildReportData(monthYM,ownerName){
   // Venda compartilhada (50/50): a parte RECEBIDA de vendas lançadas por colegas, e as
   // vendas do próprio colaborador que foram compartilhadas (contam metade para ele).
   const _comTotalV=v=>Number(v.comissaoTotal)||((Number(v.comissaoAgencia)||0)+(Number(v.comissaoFornecedor)||0))||0;
-  const compartRecebidas=(state.vendas||[]).filter(v=>v.compartilhada&&v.coownerId&&_repOwnerId&&v.coownerId===_repOwnerId&&!v.preLancada&&monthOf(v.dataVenda)===monthYM&&!_matchVenda(v));
+  // Recebidas = registros leves de comissão compartilhada endereçados a este colaborador
+  // (lidos mesmo quando a venda foi lançada por outra pessoa). Normaliza para o formato
+  // de "venda" só para a seção 5b reaproveitar o mesmo render.
+  const compartRecebidas=(state.compartilhadas||[]).filter(s=>s.paraId&&_repOwnerId&&s.paraId===_repOwnerId&&s.mes===monthYM).map(s=>({dataVenda:s.dataVenda,passageiros:[{nome:s.cliente}],numReserva:s.numReserva,fornecedor:s.fornecedor,comissaoTotal:s.comissaoTotal,owner:s.deNome}));
   const _comRecebida=compartRecebidas.reduce((s,v)=>s+_comTotalV(v)/2,0);
   const compartLancadas=[...vendasDiretas.filter(v=>v.compartilhada),...fechadasNoMes.map(o=>(state.vendas||[]).find(vv=>vv.orcamentoId===o.id)).filter(v=>v&&v.compartilhada)];
   const taxaOrc=orcamentosMes.length?Math.round((fechadasNoMes.length/orcamentosMes.length)*100):0;
