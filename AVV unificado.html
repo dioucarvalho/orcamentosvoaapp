@@ -3104,6 +3104,11 @@ async function dataAtualServidor(){
   catch(e){ console.warn('data_atual_servidor indisponível — usando relógio local (rode a migração)'); }
   return todayISO();
 }
+// Janela em que consultoras podem editar/salvar vendas JÁ lançadas sem pedir permissão:
+// o mês ATUAL e o mês ANTERIOR (ex.: em dezembro ainda dá para acertar novembro).
+// Usa o mês do SERVIDOR (imune ao relógio do PC) e a data da venda NÃO muda.
+function _mesAnterior(ym){ const p=String(ym||'').split('-'); if(p.length<2) return ''; const d=new Date((+p[0]),(+p[1])-2,1); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0'); }
+async function _vendaNaJanelaEdicao(v){ const mv=((v&&v.dataVenda)||'').slice(0,7); if(!mv) return false; const cur=await mesAtualServidor(); return mv===cur||mv===_mesAnterior(cur); }
 async function saveVendaForm(){
   _vendaReadForm();
   const v=currentVenda;
@@ -3137,7 +3142,12 @@ async function saveVendaForm(){
   const mesVenda=(v.dataVenda||'').slice(0,7);
   if(mesVenda && !v.preLancada){
     const mesServidor=await mesAtualServidor();
-    if(mesVenda!==mesServidor){
+    // Vendas JÁ lançadas no mês atual ou no anterior podem ser editadas/salvas direto
+    // (ex.: acertar a comissão compartilhada de novembro). A data NÃO muda (travada acima),
+    // então não é lançamento retroativo — é só edição de uma venda que já existe naquele mês.
+    const _jaExiste=(state.vendas||[]).some(x=>x.id===v.id);
+    const _naJanela=_jaExiste && (mesVenda===mesServidor || mesVenda===_mesAnterior(mesServidor));
+    if(mesVenda!==mesServidor && !_naJanela){
       pedirPermissao({ acaoKey:'venda_retroativa', descricao:'Lançar venda com data de '+mesVenda+' (fora do mês atual) — '+((v.passageiros&&v.passageiros[0]&&v.passageiros[0].nome)||'cliente')+', valor '+fmtBRL(Number(v.valorTotal)||0), payload:v, runDireto:()=>_doSaveVenda(v), aoEnviar:()=>closeVendaForm() });
       return;
     }
@@ -3154,7 +3164,7 @@ async function _doSaveVenda(v){
   salvarClientesDaVenda(v);
 }
 function closeVendaForm(){ const fw=document.getElementById('vendaFormWrap'); if(fw) fw.innerHTML=''; currentVenda=null; renderVendasMain(); }
-function editVenda(id){ const v=(state.vendas||[]).find(x=>x.id===id); if(v && !v.preLancada){ const tit=(v.passageiros&&v.passageiros[0]&&v.passageiros[0].nome)||'esta venda'; pedirPermissao({ acaoKey:'editar_venda', grant:true, payload:{id:id,nome:tit}, descricao:'Ver/editar a venda já lançada de "'+tit+'"', runDireto:()=>openVendaForm(id) }); } else { openVendaForm(id); } }
+async function editVenda(id){ const v=(state.vendas||[]).find(x=>x.id===id); if(!(v && !v.preLancada)){ openVendaForm(id); return; } if(currentRole()==='admin'||currentRole()==='gerente'){ openVendaForm(id); return; } if(await _vendaNaJanelaEdicao(v)){ openVendaForm(id); return; } const tit=(v.passageiros&&v.passageiros[0]&&v.passageiros[0].nome)||'esta venda'; pedirPermissao({ acaoKey:'editar_venda', grant:true, payload:{id:id,nome:tit}, descricao:'Ver/editar a venda já lançada de "'+tit+'"', runDireto:()=>openVendaForm(id) }); }
 function deleteVenda(id){ const v=(state.vendas||[]).find(x=>x.id===id); if(!v) return; const tit=(v.passageiros&&v.passageiros[0]&&v.passageiros[0].nome)||'esta venda'; const orcId=v.orcamentoId||''; pedirPermissao({ acaoKey:'excluir_venda', descricao:'Excluir a venda de "'+tit+'" (remove também a reserva no Pós-Venda'+(orcId?'; o orçamento de origem vira "Perdido"':'')+')', payload:{id:id,nome:tit}, runDireto:async ()=>{
   state.vendas=(state.vendas||[]).filter(x=>x.id!==id);
   renderVendasMain();
